@@ -1,0 +1,100 @@
+# ------------------------------
+# Python & Virtual Environment
+# ------------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg-info/
+*.egg
+*.log
+
+# Virtual environment
+.venv/
+env/
+venv/
+ENV/
+.venv*/
+venv*/
+env*/
+# If PyCharm recreates new envs
+.idea/.idea.venv
+
+# ------------------------------
+# PyCharm / JetBrains
+# ------------------------------
+.idea/
+*.iml
+*.ipr
+*.iws
+
+# ------------------------------
+# macOS & system files
+# ------------------------------
+.DS_Store
+.AppleDouble
+.LSOverride
+Thumbs.db
+
+# ------------------------------
+# UI / Qt Designer
+# ------------------------------
+# Compiled UI files
+*.pyproject
+*.qrc
+*.qrc.py
+*.ui~          # temporary files
+__designer_backup__/
+
+# ------------------------------
+# Data & Dictionaries
+# ------------------------------
+# Ignore large or licensed dictionary files
+data/*.csv
+!data/README.md     # keep placeholder README
+data/*.tsv
+data/*.yaml
+data/*.zip
+data/*.gz
+data/*.7z
+data/*.tar
+data/*.json
+data/*.txt
+
+# ------------------------------
+# Google Cloud & Credentials
+# ------------------------------
+# API keys or service account files
+# never commit keys
+keys/
+*.json
+.venv
+
+!requirements*.txt
+!.gitignore
+
+# ------------------------------
+# Logs / Debug outputs
+# ------------------------------
+*.log
+*.bak
+*.tmp
+*.swp
+*.swo
+
+# ------------------------------
+# Build / Distribution
+# ------------------------------
+build/
+dist/
+*.spec
+
+# ------------------------------
+# Test & Cache
+# ------------------------------
+.cache/
+pytest_cache/
+coverage.xml
+htmlcov/
+*.coverage

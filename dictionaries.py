@@ -1,0 +1,15 @@
+_DEMO_LEXICON = {
+    "ngo5": ["我", "I / me"],
+    "nei5": ["你", "you"],
+    "hou2": ["好", "good"],
+    "hou2 hou2": ["很好", "very good"],
+    "maa1": ["嗎", "question particle (yes/no)"],
+    "ngo5 hou2": ["我好", "I am good"],
+    "nei5 hou2": ["你好", "hello"],
+    "zou2 san4": ["早晨", "good morning"],
+    "m4 goi1": ["唔該", "thank you / excuse me"],
+    "do1 ze6": ["多謝", "thank you"],
+    "haa6 lou2": ["下路", "down the road / farewell"],
+    "hai2 ni1 dou6": ["喺呢度", "here it is"],
+    "hou2 di1 ge3 baan2 bun2": ["好啲嘅版本", "better version"],
+}
