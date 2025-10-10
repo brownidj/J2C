@@ -1,8 +1,208 @@
 # -*- coding: utf-8 -*-
-import io, os, re
 import csv
+import io
+import os
+import re
+import sys
+import unicodedata
+from typing import Optional
+from openai import OpenAI
+
+from utils_path import resource_path
+try:
+    from dictionaries import _DEMO_LEXICON, _IDIOMATIC_MAP, _GENERIC_SENSE_WORDS, _VARIANT_TO_STANDARD
+except Exception:
+    _DEMO_LEXICON = {}
+    _IDIOMATIC_MAP = {}
+    _GENERIC_SENSE_WORDS = set()
+    _VARIANT_TO_STANDARD = {}
+from dotenv import load_dotenv
+load_dotenv()
+
+_INTERNAL_WS_RE = re.compile(r"\s+")
+_STRIP_PUNCT_RE = re.compile(r"[\s，。！？、,．.·…（）()《》〈〉【】「」『』—\-~]+")
+_WORDS_HK_GLOSS = None  # cache
+_DEMO_HANZI_TO_EN = None  # cache
+_CCCANTO_PATH = os.path.join("data", "cccanto-webdist.txt")
+_cccanto_gloss = None  # dict: hanzi -> english
+_client = None
+
+
+# Map rare/variant CJK characters to their standard forms
+
+
+
+# --- Auto-learning of idioms -------------------------------------------------
+
+def _safe_read_dictionaries_source() -> str:
+    """Read dictionaries.py source as text; return empty string on failure."""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        p = os.path.join(here, 'dictionaries.py')
+        with io.open(p, 'r', encoding='utf-8') as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+def _append_to_idiomatic_map_source(hanzi: str, english: str) -> bool:
+    """Append an entry to _IDIOMATIC_MAP in dictionaries.py.
+    This edits the source file in-place by inserting a line `'    "<hanzi>": "<english>",\n'`
+    before the closing `}` of `_IDIOMATIC_MAP = { ... }`.
+    Returns True if a change was made, False otherwise.
+    """
+    if not hanzi or not english:
+        return False
+    src = _safe_read_dictionaries_source()
+    if not src:
+        return False
+
+    # If already present (via imported map), don't add.
+    try:
+        if hanzi in _IDIOMATIC_MAP:
+            return False
+    except Exception:
+        pass
+
+    # Find the _IDIOMATIC_MAP block
+    start = src.find('_IDIOMATIC_MAP')
+    if start == -1:
+        return False
+    brace_open = src.find('{', start)
+    brace_close = src.find('}', brace_open)
+    if brace_open == -1 or brace_close == -1:
+        return False
+
+    # Prepare safe line (escape quotes and backslashes)
+    key = hanzi.replace('\\', r'\\').replace('"', r'\"')
+    val = english.replace('\\', r'\\').replace('"', r'\"')
+    new_line = f'    "{key}": "{val}",\n'
+
+    # Insert before closing brace
+    new_src = src[:brace_close] + new_line + src[brace_close:]
+
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        p = os.path.join(here, 'dictionaries.py')
+        with io.open(p, 'w', encoding='utf-8') as f:
+            f.write(new_src)
+        # Also update in-memory map for current process
+        try:
+            _IDIOMATIC_MAP[key] = val
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _is_conversational_candidate(hanzi: str, english: str) -> bool:
+    """Heuristics: treat short, everyday phrases as candidates for idiom learning."""
+    if not hanzi or not english:
+        return False
+    s = _normalize_hanzi_variants(hanzi)
+    L = len(s)
+    if L < 2 or L > 14:
+        return False
+    # Common conversational signals
+    particles = '啦喇呢呀喎㗎噶囉嘅咩吖啩吧啦'  # includes dup for robustness
+    if any(ch in s for ch in particles):
+        return True
+    # If words.hk knows the headword, likely a lexicalized phrase
+    try:
+        if s in _load_words_hk_set():
+            return True
+    except Exception:
+        pass
+    # If the English looks natural (not purely generic tokens)
+    toks = [t.strip().lower() for t in re.split(r'[;/]', english) if t.strip()]
+    if toks and not all(t in _GENERIC_SENSE_WORDS or len(t) <= 3 for t in toks):
+        return True
+    return False
+
+
+def maybe_learn_idiom(hanzi: str, jyutping: Optional[str], english: str) -> bool:
+    """Public hook: if phrase looks like a conversational idiom, persist it into _IDIOMATIC_MAP.
+    Returns True if we appended to dictionaries.py, else False.
+    """
+    try:
+        if not hanzi or not english:
+            return False
+        s = _normalize_hanzi_variants(hanzi)
+        if not _is_conversational_candidate(s, english):
+            return False
+        # Don’t overwrite existing precise entries.
+        if s in _IDIOMATIC_MAP:
+            return False
+        return _append_to_idiomatic_map_source(s, english)
+    except Exception:
+        return False
+
+def _load_cccanto_gloss():
+    global _cccanto_gloss
+    if isinstance(_cccanto_gloss, dict):
+        return _cccanto_gloss
+    d = {}
+    path = resource_path(_CCCANTO_PATH)
+    if not os.path.isfile(path):
+        _cccanto_gloss = {}
+        return _cccanto_gloss
+
+    with io.open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            # Typical format: <trad>\t<simp>\t<jyutping>\t<english>
+            parts = line.split("\t")
+            if len(parts) < 4:
+                continue
+            trad = parts[0].strip()
+            english = parts[-1].strip()
+            if trad and english and english.upper() != "X":
+                # Keep first sense only for brevity
+                d[trad] = english.split(";")[0].strip()
+    _cccanto_gloss = d
+    return d
+
+def _demo_hanzi_to_english():
+    global _DEMO_HANZI_TO_EN
+    if isinstance(_DEMO_HANZI_TO_EN, dict):
+        return _DEMO_HANZI_TO_EN
+    m = {}
+    try:
+        for jp, val in _DEMO_LEXICON.items():
+            # Accept either [hanzi, english] or (hanzi, english)
+            if isinstance(val, (list, tuple)) and len(val) >= 2:
+                hanzi, eng = val[0], val[1]
+                if isinstance(hanzi, str) and isinstance(eng, str) and hanzi:
+                    m[hanzi.strip()] = eng.strip()
+    except Exception:
+        pass
+    _DEMO_HANZI_TO_EN = m
+    return m
+
+
+
+def _normalize_hanzi_variants(s: str) -> str:
+    """Normalize Unicode and replace rare variant CJK with common forms."""
+    if not s:
+        return s
+    s = unicodedata.normalize('NFKC', s)
+    return ''.join(_VARIANT_TO_STANDARD.get(ch, ch) for ch in s)
+
+
+# Public helper to expose normalized Hanzi for UI display.
+def normalize_hanzi(s: str) -> str:
+    """Public helper to expose normalized Hanzi for UI display.
+    Keeps variant normalization *outside* of the main display so we can
+    show original Cantonese variants while also showing a standard form.
+    """
+    return _normalize_hanzi_variants(s or "")
+
 
 DATA_DIR = os.path.join("data")
+
 
 def _detect_cedict_path():
     # Try common filenames in ./data
@@ -24,12 +224,14 @@ def _detect_cedict_path():
     p = os.path.join(DATA_DIR, "cedict")
     return p if os.path.isfile(p) else None
 
+
 _cedict_map = None
 _brackets = re.compile(r"\[.*?\]\s*")  # strip pinyin in [..]
-_slashes = re.compile(r"\s*/\s*")      # split senses
+_slashes = re.compile(r"\s*/\s*")  # split senses
 
 _WORDS_HK_PATH = os.path.join("data", "wordslist.csv")
 _words_hk_set = None  # set of valid Cantonese headwords
+
 
 def _load_cedict():
     global _cedict_map
@@ -64,6 +266,7 @@ def _load_cedict():
     _cedict_map = m
     return m
 
+
 def _load_words_hk_set():
     global _words_hk_set
     if _words_hk_set is not None:
@@ -86,8 +289,10 @@ def _load_words_hk_set():
     _words_hk_set = s
     return s
 
+
 _WORDS_HK_FULL_PATH = os.path.join("data", "words_hk.csv")
 _words_hk_gloss = None  # dict: hanzi -> english gloss (string)
+
 
 def _find_header(colnames, candidates):
     for c in candidates:
@@ -96,24 +301,29 @@ def _find_header(colnames, candidates):
                 return name
     return None
 
+
 def _extract_first_eng(text: str) -> str:
     """Extract the first English gloss from a words.hk explanation blob.
-    If lines start with 'eng:', return the first such line (without the prefix).
-    Otherwise, return the first ASCII-dominant chunk as a fallback.
+    Accepts lines beginning with or containing 'eng:' / 'eng：'. Falls back to
+    ASCII-only text when no explicit eng-line is found.
     """
     if not text:
         return ""
     t = text.strip()
-    lines = [ln.strip() for ln in t.splitlines() if ln.strip()]
-    for ln in lines:
-        if ln.lower().startswith('eng:'):
-            return " ".join(ln[4:].strip().split())
-    # Remove obvious Cantonese/YUE markers
-    lines = [ln for ln in lines if not ln.lower().startswith('yue:')]
+    # Prefer explicit 'eng:' line (start of line, case-insensitive)
+    m = re.search(r"(?im)^\s*eng[:：]\s*(.+)$", t)
+    if m:
+        return " ".join(m.group(1).strip().split())
+    # If not at the beginning of a line, try anywhere in the blob
+    m = re.search(r"(?i)eng[:：]\s*(.+)", t)
+    if m:
+        return " ".join(m.group(1).strip().split())
+    # Fallback: remove obvious yue lines and take ASCII-dominant chunk
+    lines = [ln for ln in (ln.strip() for ln in t.splitlines()) if ln and not ln.lower().startswith('yue:')]
     candidate = " ".join(lines)
     ascii_only = ''.join(ch if 32 <= ord(ch) < 127 else ' ' for ch in candidate)
-    ascii_only = " ".join(ascii_only.split())
-    return ascii_only
+    return " ".join(ascii_only.split())
+
 
 def _load_words_hk_gloss():
     """Load words.hk export into {hanzi -> english_gloss}.
@@ -123,85 +333,53 @@ def _load_words_hk_gloss():
           id, "<hanzi>:<jyutping>", english, variant?, review_status, visibility
     Also detects if the file is actually HTML (download page) and skips it.
     """
-    global _words_hk_gloss
-    if _words_hk_gloss is not None:
-        return _words_hk_gloss
+    global _WORDS_HK_GLOSS
+    if isinstance(_WORDS_HK_GLOSS, dict):
+        return _WORDS_HK_GLOSS
 
+    path = resource_path("data/words_hk.csv")
     d = {}
-    if not os.path.isfile(_WORDS_HK_FULL_PATH):
-        _words_hk_gloss = d
-        return d
 
     try:
-        # Peek to detect accidental HTML
-        with io.open(_WORDS_HK_FULL_PATH, "r", encoding="utf-8", errors="replace") as fpeek:
-            head = fpeek.read(2048)
-        if "<html" in head.lower() or "<head" in head.lower() or "<meta" in head.lower():
-            print("[words.hk] 'data/words_hk.csv' appears to be HTML (download page), not the CSV export. Skipping.")
-            _words_hk_gloss = d
-            return d
-
-        # Decide if it looks like headered CSV by inspecting the first line
-        with io.open(_WORDS_HK_FULL_PATH, "r", encoding="utf-8", errors="replace") as f:
-            first_line = f.readline().strip().lower()
-
-        looks_headered = any(k in first_line for k in ("word", "english", "definition", "headword", "characters", "詞條", "字詞"))
-
-        if looks_headered:
-            # Headered CSV path
-            with io.open(_WORDS_HK_FULL_PATH, "r", encoding="utf-8") as f2:
-                dr = csv.DictReader(f2)
-                cols = [c for c in (dr.fieldnames or [])]
-                hanzi_col = _find_header(cols, ("word", "headword", "written", "characters", "詞條", "字詞"))
-                eng_col   = _find_header(cols, ("english", "eng", "definition_en", "gloss_en", "explanation_en", "explanations_en"))
-                if not hanzi_col or not eng_col:
-                    _words_hk_gloss = d
-                    return d
-                for row in dr:
-                    if not row:
-                        continue
-                    hanzi = (row.get(hanzi_col) or "").strip()
-                    gloss_raw = (row.get(eng_col) or "").strip()
-                    if not hanzi or not gloss_raw or gloss_raw == "未有內容 NO DATA":
-                        continue
-                    gloss = _extract_first_eng(gloss_raw)
-                    if gloss:
-                        d.setdefault(hanzi, gloss)
-            _words_hk_gloss = d
-            return d
-
-        # Headerless CSV path
-        with io.open(_WORDS_HK_FULL_PATH, "r", encoding="utf-8", errors="replace") as f3:
-            rdr = csv.reader(f3)
+        with io.open(path, "r", encoding="utf-8", errors="replace") as f:
+            rdr = csv.reader(f)
             for row in rdr:
-                if not row:
+                if not row or len(row) < 2:
                     continue
-                joined = ",".join(row).strip()
-                if not joined:
-                    continue
-                # Skip obvious metadata rows
-                if "Generated" in joined and "ALL RIGHTS RESERVED" in joined:
-                    continue
-                # Expect at least: id, "hanzi:jyutping", english
-                if len(row) < 3:
-                    continue
-                head = (row[1] or "").strip().strip('"')
-                if ":" in head:
-                    hanzi = head.split(":", 1)[0].strip()
-                else:
-                    hanzi = head
-                eng_raw = (row[2] or "").strip()
-                if not hanzi or not eng_raw or eng_raw == "未有內容 NO DATA":
-                    continue
-                gloss = _extract_first_eng(eng_raw)
-                if gloss:
-                    d.setdefault(hanzi, gloss)
-    except Exception as e:
-        print("[words.hk] failed to parse:", e)
-        d = {}
 
-    _words_hk_gloss = d
+                # row[1] looks like "百家樂:baak3 gaa1 lok6" or "漢字:jyutping,別名:jyutping"
+                field1 = row[1].strip()
+                if not field1:
+                    continue
+                hanzi = field1.split(",")[0].split(":")[0].strip()
+                if not hanzi:
+                    continue
+
+                # The English lives in the big multi-line blob from row[2:]
+                blob = "\n".join(c for c in row[2:] if c)
+                if not blob:
+                    continue
+
+                # Find first line starting with "eng:"
+                english = ""
+                for ln in blob.splitlines():
+                    s = ln.strip()
+                    if s.lower().startswith("eng:"):
+                        english = s[4:].strip()
+                        break
+
+                if english and english != "未有內容 NO DATA":
+                    d[hanzi] = english
+    except Exception as e:
+        # Optional: print for diagnostics
+        if os.environ.get("APP_DEBUG"):
+            print(f"[gloss_providers] words.hk load error: {e}", file=sys.stderr)
+
+    _WORDS_HK_GLOSS = d
+    if os.environ.get("APP_DEBUG"):
+        print(f"[gloss_providers] words_hk_gloss_entries = {len(d)}  ({path})", file=sys.stderr)
     return d
+
 
 def _is_rare_cjk_char(ch: str) -> bool:
     # Penalize Extension blocks and non-CJK codepoints
@@ -215,12 +393,14 @@ def _is_rare_cjk_char(ch: str) -> bool:
     # Other extensions or non-CJK -> strong penalty
     return True
 
+
 def _contains_cjk(s: str) -> bool:
     for ch in s:
         cp = ord(ch)
         if 0x3400 <= cp <= 0x4DBF or 0x4E00 <= cp <= 0x9FFF or 0x20000 <= cp <= 0x2EBEF:
             return True
     return False
+
 
 def _english_only(gloss: str) -> str:
     # Remove pinyin blocks in square brackets and strip obvious cross-refs with CJK
@@ -232,6 +412,7 @@ def _english_only(gloss: str) -> str:
     # Normalize whitespace
     return " ".join(g.split())
 
+
 def _clean_gloss(gloss: str) -> str:
     # Keep the first sense; strip common noisy prefixes
     g = gloss.split(";")[0].strip()
@@ -241,21 +422,23 @@ def _clean_gloss(gloss: str) -> str:
     g = _english_only(g)
     return g
 
+
 def _score_segment(seg: str, gloss: str) -> int:
     """Heuristic score: prefer longer segments, penalize rare single chars and noisy glosses."""
     score = 0
     L = len(seg)
-    score += L * 10          # strong preference for longer matches (multi‑char words/phrases)
+    score += L * 10  # strong preference for longer matches (multi‑char words/phrases)
     if L == 1:
-        score -= 8           # penalize single-character matches
+        score -= 8  # penalize single-character matches
         if _is_rare_cjk_char(seg):
-            score -= 12      # extra penalty for rare/extensional chars
+            score -= 12  # extra penalty for rare/extensional chars
     g = gloss.lower()
     if g.startswith("variant of ") or g.startswith("old variant of "):
-        score -= 6           # downweight variant explanations
+        score -= 6  # downweight variant explanations
     if not gloss:
         score -= 15  # avoid empty/garbage glosses
     return score
+
 
 def data_status():
     """Return a dict with counts and detected paths for debugging."""
@@ -270,64 +453,303 @@ def data_status():
         'words_hk_gloss_entries': len(whk_gl),
     }
 
+
 def gloss_from_hanzi(hanzi: str) -> str:
-    m = _load_cedict()
-    whk = _load_words_hk_set()
-    whk_gloss = _load_words_hk_gloss()
-    if not m and not whk_gloss:
-        print("[gloss] No CEDICT or words.hk gloss data loaded. Place an unzipped CEDICT .txt in ./data (e.g., cedict_1_0_ts_utf-8_mdbg.txt) or a real words_hk.csv export.")
     if not hanzi:
         return ""
+    s = str(hanzi).strip()
+    if not s:
+        return ""
+    # Normalize rare variants to common forms so lookups match
+    s = _normalize_hanzi_variants(s)
+    if os.environ.get("APP_DEBUG"):
+        print(f"[gloss] hanzi={repr(s)}")
 
-    # 0) Prefer words.hk full export if available
-    if hanzi in whk_gloss:
-        return whk_gloss[hanzi]
+    # 1) words.hk exact match
+    d = _load_words_hk_gloss()
+    if s in d and d[s]:
+        return _clean_gloss(d[s])
+    cc = _load_cccanto_gloss()
+    if s in cc and cc[s]:
+        return _clean_gloss(cc[s])
 
-    # 1) Direct lookup of the whole string
-    if hanzi in m:
-        direct = _clean_gloss(m[hanzi])
-        if direct:
-            return direct
+    # 2) Demo lexicon fallback (Hanzi -> English)
+    demo = _demo_hanzi_to_english()
+    if s in demo and demo[s]:
+        return _clean_gloss(demo[s])
 
-    # 2) Greedy segmentation with heuristic scoring at each step
-    out = []
+    # 3) Longest-prefix fallback against words.hk
+    n = len(s)
+    for L in range(n, 0, -1):
+        sub = s[:L]
+        if sub in d and d[sub]:
+            return _clean_gloss(d[sub])
+
+    # 4) Longest-prefix fallback against demo lexicon
+    for L in range(n, 0, -1):
+        sub = s[:L]
+        if sub in demo and demo[sub]:
+            return _clean_gloss(demo[sub])
+
+    return ""
+
+def segment_and_gloss(hanzi: str) -> str:
+    if not hanzi:
+        return ""
+    s = _normalize_hanzi_variants(hanzi.strip())
+
+    whk = _load_words_hk_gloss()
+    cc = _load_cccanto_gloss()
+    demo = _demo_hanzi_to_english()
+    ced = _load_cedict()
+
+    n = len(s)
     i = 0
-    n = len(hanzi)
+    pieces = []
     while i < n:
-        best = None           # (score, end_index, cleaned_gloss)
-        j = n
-        while j > i:
-            seg = hanzi[i:j]
-            # Prefer words.hk gloss when available
-            if seg in whk_gloss:
-                cg = whk_gloss[seg]
-                sc = _score_segment(seg, cg) + 25  # strong bonus for words.hk with gloss
-                if seg in whk:
-                    sc += 10  # additional bonus if also a headword
-                if (best is None) or (sc > best[0]):
-                    best = (sc, j, cg)
-            else:
-                gloss = m.get(seg)
-                if gloss:
-                    cg = _clean_gloss(gloss)
-                    if not cg:
-                        j -= 1
-                        continue
-                    sc = _score_segment(seg, cg)
-                    if seg in whk:
-                        sc += 20  # prefer segments that are actual words.hk headwords
-                    if (best is None) or (sc > best[0]):
-                        best = (sc, j, cg)
-            j -= 1
-        if best is not None:
-            out.append(best[2])
-            i = best[1]
+        best = None
+        best_gloss = ""
+        # try longest first
+        for L in range(min(6, n - i), 0, -1):
+            sub = s[i:i+L]
+            # priority order: words.hk, CC-Canto, demo, CEDICT
+            if sub in whk and whk[sub]:
+                best, best_gloss = sub, _clean_gloss(whk[sub]); break
+            if sub in cc and cc[sub]:
+                best, best_gloss = sub, _clean_gloss(cc[sub]); break
+            if sub in demo and demo[sub]:
+                best, best_gloss = sub, _clean_gloss(demo[sub]); break
+            if sub in ced and ced[sub]:
+                best, best_gloss = sub, _clean_gloss(ced[sub]); break
+        if best:
+            pieces.append(best_gloss or best)
+            i += len(best)
         else:
-            # Unknown char: keep visible but move on
-            out.append(hanzi[i])
+            # unknown char; append as-is and advance
+            pieces.append(s[i])
             i += 1
 
-    result = "; ".join(out).strip()
-    if not result or _contains_cjk(result):
-        return "(no English meaning found)"
-    return result
+    # Join with slashes to indicate composition
+    gloss = " / ".join(pieces)
+    return " ".join(gloss.split()).strip()
+
+def _get_openai():
+    global _client
+    if _client is None:
+        # Accept both standard and project-specific env var names
+        key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_JYUTPING_API_KEY")
+        if not key:
+            if os.environ.get("APP_DEBUG"):
+                print("[openai] No API key found in OPENAI_API_KEY or OPENAI_JYUTPING_API_KEY", file=sys.stderr)
+            return None
+        _client = OpenAI(api_key=key)
+    return _client
+
+_SYSTEM = (
+    "You are a Cantonese→English translator focused on SPOKEN Hong Kong Cantonese. "
+    "Prioritise colloquial, conversational usage over literary/written registers. "
+    "Translate exactly the provided HANZI (do not add/replace characters). "
+    "Use Jyutping only to confirm readings; never let it change the meaning. "
+    "Handle sentence-final particles (啦/喇, 呀, 喎, 㗎/噶, 囉, 嘅, 咩, 吖, 啩, 吧) as pragmatic nuance in natural English (e.g., softening, suggestion, obviousness), not literally. "
+    "Prefer everyday idioms and phrasing; avoid Mandarinisms and formal diction. "
+    "Respect distinctions such as: 夜(je6)=late/night; 熱(jit6)=hot; 地(dei6)=particle; 的(dik1)=structural particle. "
+    "Keep named entities as is. If the source is a fragment, translate as a natural fragment. "
+    "Output ONE short, idiomatic English sentence (or fragment), neutral tone, no romanisation, no extra commentary."
+)
+
+
+# Deterministic idiomatic templates for common patterns to avoid LLM drift
+def _idiomatic_template(hanzi: str, jyutping: Optional[str] = None) -> Optional[str]:
+    """Return a deterministic idiomatic translation for common patterns to avoid LLM drift.
+    Looks up standardized-Hanzi keys in `_IDIOMATIC_MAP` from dictionaries.py.
+    Strategy:
+      1) normalize rare variants -> standard forms
+      2) exact match against keys, else longest substring match (length >= 2)
+    """
+    if not hanzi:
+        return None
+    s = _normalize_hanzi_variants(hanzi)
+
+    # 1) Exact match
+    try:
+        if s in _IDIOMATIC_MAP:
+            val = _IDIOMATIC_MAP.get(s)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    except Exception:
+        pass
+
+    # 2) Longest substring match (min length 2 to reduce false positives)
+    try:
+        if _IDIOMATIC_MAP:
+            # Sort keys by length descending so the first hit is the longest
+            for k in sorted(_IDIOMATIC_MAP.keys(), key=len, reverse=True):
+                if len(k) >= 2 and k in s:
+                    v = _IDIOMATIC_MAP[k]
+                    if isinstance(v, str) and v.strip():
+                        return v.strip()
+    except Exception:
+        pass
+
+
+    return None
+
+def _needs_enrichment(gloss: str) -> bool:
+    """Detect when a gloss is too generic or listy and should be upgraded.
+    Uses _GENERIC_SENSE_WORDS (from dictionaries.py) to decide if most items are bland.
+    """
+    if not gloss:
+        return True
+    g = gloss.strip()
+    # Very short outputs typically aren't helpful
+    if len(g) < 8:
+        return True
+    # If it's a slash/semicolon composition, we likely want a paraphrase
+    if "/" in g:
+        return True
+    # Literal noise / variant markers
+    bad_bits = ("variant", "old variant", "[", "]", "|")
+    if any(x in g.lower() for x in bad_bits):
+        return True
+
+    # Tokenize by slash/semicolon — common from dictionary-style senses
+    parts = [p.strip().lower() for p in re.split(r"[;/]", g) if p.strip()]
+    if not parts:
+        return True
+
+    # Count how many parts are generic; if *most* are generic, enrich.
+    generic_hits = sum(1 for p in parts if p in _GENERIC_SENSE_WORDS)
+    # Require the majority to be generic before enriching, to avoid false positives
+    threshold = max(1, (len(parts) * 2) // 3)  # ~ two-thirds
+    if generic_hits >= threshold:
+        return True
+
+    return False
+
+def llm_enrich_gloss(hanzi: str, jyutping: Optional[str] = None) -> Optional[str]:
+    """Return a better, idiomatic English paraphrase via OpenAI, or None if unavailable."""
+    client = _get_openai()
+    if not client or not hanzi:
+        return None
+    # Deterministic idiomatic template short-circuit
+    tpl = _idiomatic_template(hanzi, jyutping)
+    if tpl:
+        return tpl
+    try:
+        user_input = f"HANZI: {hanzi}\nJYUTPING: {jyutping or '(unknown)'}"
+        resp = client.responses.create(
+            model="gpt-4.1-mini",  # cost-efficient, good quality; or "gpt-4o-mini"
+            input=user_input,
+            instructions=_SYSTEM,
+            max_output_tokens=80,
+        )
+        text = resp.output_text.strip()
+        # one more safety pass: single line, no quotes
+        text = " ".join(text.replace('"', '').split())
+        # Post-LLM sanity: if the hanzi contains 夜 (late/night) and the LLM wrote "hot",
+        # prefer a deterministic template or soften to "late".
+        if "夜" in hanzi and re.search(r"\bhot\b", text, flags=re.IGNORECASE):
+            tpl2 = _idiomatic_template(hanzi, jyutping)
+            if tpl2:
+                return tpl2
+            text = re.sub(r"\bhot\b", "late", text, flags=re.IGNORECASE)
+        # Attempt to persist common conversational phrases into the idiom map
+        try:
+            maybe_learn_idiom(hanzi, jyutping, text)
+        except Exception:
+            pass
+        return text or None
+    except Exception:
+        return None
+
+# def test_openai_connection():
+#     key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_JYUTPING_API_KEY")
+#     if os.environ.get("APP_DEBUG"):
+#         which = "OPENAI_API_KEY" if os.environ.get("OPENAI_API_KEY") else ("OPENAI_JYUTPING_API_KEY" if os.environ.get("OPENAI_JYUTPING_API_KEY") else "(none)")
+#         print(f"[ChatGPT Test] Using env var: {which}")
+#     if not key:
+#         print("[ChatGPT Test] ❌ Test No API key found in environment.")
+#         return
+#     try:
+#         client = OpenAI(api_key=key)
+#         resp = client.responses.create(
+#             model="gpt-4.1-mini",
+#             input="Respond with the word 'connected' if you are online.",
+#             max_output_tokens=32,
+#         )
+#         text = resp.output_text.strip()
+#         if "connected" in text.lower():
+#             print("[ChatGPT Test] ✅ Connection successful — ChatGPT responded.")
+#         else:
+#             print(f"[ChatGPT Test] ⚠️ Unexpected reply: {text}")
+#     except Exception as e:
+#         print(f"[ChatGPT Test] ❌ Connection failed: {e}")
+
+
+if __name__ == "__main__":
+    # test_openai_connection()
+    # Jyutping test list
+    test_jyutping_list = [
+        # "nei5 hou2", "m4 goi1", "do1 ze6", "hai6", "m4 hai6",
+        # "sik6 zo2 faan6", "jau5", "mou5", "ngo5 oi3 nei5", "hou2 gwaai3",
+        # "hou2 coi2", "mou5 so2 wai6", "dak1 laa1", "hou2 laa1",
+        # "haau2 saam1", "faai3 di1", "leng3 neoi5", "siu2 siu2", "zau6 laa1",
+        "hoi1 sam1", "gam1 jat6 taai3 je6 laa3", "ngo5 dei6 ji4 gaa1 zau2 laa1",
+        "hou2 noi6 mou5 gin3 laa3", "sik6 zo2 faan6", "jau5", "mou5",
+        "ngo5 oi3 nei5", "hou2 gwaai3", "nei5 ho2 m4 ho2 ji5 bong1 ngo5 aa3?",
+        "ting1 jat6 zoi3 gong2 laa1", "ngo5 m4 hai2 uk1 kei2 laa3"
+    ]
+
+    try:
+        from converter import translate_jyutping_to_candidates
+    except Exception:
+        translate_jyutping_to_candidates = None
+    # from gloss_providers import gloss_from_hanzi
+
+    print("\n=== Testing gloss lookups ===\n")
+
+    for jp in test_jyutping_list:
+        hanzi = ""
+        if translate_jyutping_to_candidates is not None:
+            try:
+                res = translate_jyutping_to_candidates(jp, top_n=1)
+                if isinstance(res, (list, tuple)):
+                    hanzi = res[0] if res else ""
+                elif isinstance(res, str):
+                    hanzi = res
+                else:
+                    hanzi = str(res or "")
+            except Exception:
+                hanzi = ""
+        used_llm = False
+        # If still empty, skip gloss
+        # 1) direct gloss
+        gloss = gloss_from_hanzi(hanzi) if hanzi else "(no hanzi)"
+
+        # 2) segmentation fallback if enrichment is needed
+        if hanzi and _needs_enrichment(gloss):
+            try:
+                seg = segment_and_gloss(hanzi)
+            except Exception as e:
+                seg = ""
+                if os.environ.get("APP_DEBUG"):
+                    print(f"[debug] segment_and_gloss failed: {e}")
+            if seg:
+                gloss = seg
+
+        # 2.5) Deterministic idioms to avoid LLM drift
+        tpl = _idiomatic_template(hanzi, jp)
+        if tpl and _needs_enrichment(gloss):
+            gloss = tpl
+
+        # 3) LLM enrichment if still in need
+        if hanzi and _needs_enrichment(gloss):
+            if os.environ.get("APP_DEBUG"):
+                has_key = bool(os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_JYUTPING_API_KEY"))
+                print(f"[debug] attempting LLM enrichment; api_key_present={has_key}")
+            enriched = llm_enrich_gloss(hanzi, jp)
+            if enriched:
+                gloss = enriched
+                used_llm = True
+        out_meaning = gloss + (" (Used ChatGPT)" if used_llm else "")
+        print(f"Jyutping: {jp}\nHanzi: {hanzi or '(none)'}\nMeaning: {out_meaning}\n{'-' * 40}")

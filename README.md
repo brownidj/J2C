@@ -1,0 +1,1 @@
+Dictionary data © Words.hk, used under the Non-Commercial Open Data License 1.0 (《非商業開放資料授權協議 1.0》).

@@ -8,11 +8,10 @@ Strategy:
 3) Fallback: your local demo lexicon (_DEMO_LEXICON) if present.
 """
 
-from typing import List
-import os
 import io
+import os
 import urllib.request
-import sys
+from typing import List
 
 # Keep your demo lexicon as last-resort fallback
 try:
@@ -101,7 +100,8 @@ def refresh_rime_cache_from_file(yaml_path: str) -> bool:
             with io.open(_RIME_CACHE_PATH, "r", encoding="utf-8") as f:
                 txt = f.read()
             if "\t" not in txt:
-                print("[jyut2han] The provided YAML appears to be a meta file with import_tables and no entries. Use --refresh or provide the BUILT dict.")
+                print(
+                    "[jyut2han] The provided YAML appears to be a meta file with import_tables and no entries. Use --refresh or provide the BUILT dict.")
         except Exception:
             pass
         return True
@@ -109,7 +109,6 @@ def refresh_rime_cache_from_file(yaml_path: str) -> bool:
         print("[jyut2han] Failed to build cache from file:", e)
         return False
 
-from glob import glob
 
 def refresh_rime_cache_from_dir(dir_path: str) -> bool:
     """Build cache from a directory containing component dict YAMLs.
@@ -307,13 +306,15 @@ def translate_jyutping_to_candidates(jyutping: str, top_n: int = 5) -> List[str]
         return [joined]
     return []
 
+
 if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Jyutping→Hanzi cache tools")
     parser.add_argument("--refresh", action="store_true", help="Force download cache from web")
     parser.add_argument("--from-file", dest="from_file", help="Build cache from local jyut6ping3.dict.yaml")
-    parser.add_argument("--from-dir", dest="from_dir", help="Build cache by merging component dict YAMLs in a directory")
+    parser.add_argument("--from-dir", dest="from_dir",
+                        help="Build cache by merging component dict YAMLs in a directory")
     args = parser.parse_args()
 
     print("Cache file:", _RIME_CACHE_PATH)
@@ -341,4 +342,5 @@ if __name__ == "__main__":
     except Exception:
         pass
     if len(rmap) == 0:
-        print("[jyut2han] 0 entries loaded. This usually means you fed a meta YAML. Try:\n  - python3 converter.py --refresh\n  - or pass the BUILT file: converter.py --from-file ~/.jyut2han/tmp/jyut6ping3.dict.yaml (built version)")
+        print(
+            "[jyut2han] 0 entries loaded. This usually means you fed a meta YAML. Try:\n  - python3 converter.py --refresh\n  - or pass the BUILT file: converter.py --from-file ~/.jyut2han/tmp/jyut6ping3.dict.yaml (built version)")

@@ -1,0 +1,18 @@
+cd ~/PycharmProjects/JyutpingToCantoneseTranslator
+
+rm -rf build dist JyutpingToCantonese.spec
+
+python3 -m PyInstaller app.py \
+  --name "JyutpingToCantonese" \
+  --windowed --noconfirm --clean \
+  --add-data "form.ui:." \
+  --add-data "data:data" \
+  --hidden-import PySide6.QtUiTools \
+  --hidden-import PySide6.QtMultimedia \
+  --hidden-import PySide6.QtMultimediaWidgets
+
+APP_DEBUG=1 ./JyutpingToCantonese.app/Contents/MacOS/JyutpingToCantonese
+
+cd ~/PycharmProjects/JyutpingToCantoneseTranslator/dist
+./JyutpingToCantonese.app/Contents/MacOS/JyutpingToCantonese
+
