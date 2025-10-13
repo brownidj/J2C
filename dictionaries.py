@@ -15,16 +15,27 @@ _DEMO_LEXICON = {
 }
 
 _VARIANT_TO_STANDARD = {
-    '㛋': '你',  # variant mapped to 你
-    '㝀': '好',  # variant mapped to 好
-    '㦱': '我',  # variant mapped to 我
-    '䒃': '好',  # rare form mapped to 好
-    '㐷': '你',  # another variant mapped to 你
-    '㑀': '太',  # variant mapped to 太 (taai3)
-    '㖡': '夜',  # variant mapped to 夜 (je6)
-    '㙤': '啦',  # variant mapped to 啦/喇 (laa3), pick 啦 for lookup
-    '啊': '呀',  # final particle variant: aa3 -> jaa3 for normalization
-    '㖸': '啦',  # rare final particle variant -> laa3 (啦)
+    '㛋': '你',
+    '㝀': '好',
+    '䒃': '好',
+    '㐷': '你',
+    '㑀': '太',
+    '㖡': '夜',
+    '啊': '呀',
+    '㖸': '啦',
+    '㼅': '講',  # gong2
+    '㗈': '慢',  # maan6
+    '㦱': '我',  # ngo5
+    '呣': '唔',  # m4 (negator)
+    '㔽': '有',  # jau5
+    '㑄': '冇',  # mou5
+    '㙤': '啦',  # laa1/laa3 SFP (喇/啦 family)
+}
+
+_DO_NOT_ENRICH = {
+    "happy", "thanks", "thank you", "sorry", "yes", "no", "okay", "ok",
+    "sure", "fine", "great", "cool", "hello", "hi", "bye", "good", "bad",
+    "busy", "free"
 }
 
 # Common conversational Cantonese idioms / set phrases.
@@ -302,8 +313,16 @@ _IDIOMATIC_MAP = {
     "費事啦": "better not / no need (to avoid trouble)",  # fai3 si6 laa1
     "唔係幾好": "not very good",  # m4 hai6 gei2 hou2
     "點算好": "what should I do?",  # dim2 syun3 hou2
-    "講慢啲": "speak more slowly",  # gong2 maan6 di1
     "講清楚啲": "explain more clearly",  # gong2 cing1 co2 di1
+    "我㤅你": "I love you.",
+    "你㐓唔㐓㕥㨍我[aa3?]": "Can you help me?",
+    "聼日䵧講啦": "We'll talk again tomorrow.",
+    "我唔喺屋企啦": "I’m not at home.",
+    "你好嘢": "well done / nice one",  # nei5 hou2 je5
+    "咁啱": "what a coincidence / just right",  # gam3 ngaam1
+    "抵死": "so funny / hilarious",  # dai2 sei2
+    "有心啦": "thanks for the thought / that’s kind of you",  # jau5 sam1 laa1
+    "行開啲": "move aside a bit",  # haang4 hoi1 di1
 }
 
 _GENERIC_SENSE_WORDS = {

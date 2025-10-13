@@ -10,14 +10,17 @@ from openai import OpenAI
 
 from utils_path import resource_path
 try:
-    from dictionaries import _DEMO_LEXICON, _IDIOMATIC_MAP, _GENERIC_SENSE_WORDS, _VARIANT_TO_STANDARD
+    from dictionaries import (_DEMO_LEXICON,
+                              _IDIOMATIC_MAP,
+                              _GENERIC_SENSE_WORDS,
+                              _VARIANT_TO_STANDARD,
+                              _DO_NOT_ENRICH)
 except Exception:
     _DEMO_LEXICON = {}
     _IDIOMATIC_MAP = {}
     _GENERIC_SENSE_WORDS = set()
     _VARIANT_TO_STANDARD = {}
-from dotenv import load_dotenv
-load_dotenv()
+    _DO_NOT_ENRICH = set()
 
 _INTERNAL_WS_RE = re.compile(r"\s+")
 _STRIP_PUNCT_RE = re.compile(r"[\s，。！？、,．.·…（）()《》〈〉【】「」『』—\-~]+")
@@ -26,11 +29,9 @@ _DEMO_HANZI_TO_EN = None  # cache
 _CCCANTO_PATH = os.path.join("data", "cccanto-webdist.txt")
 _cccanto_gloss = None  # dict: hanzi -> english
 _client = None
+# Prevent repeated API key warnings
 
-
-# Map rare/variant CJK characters to their standard forms
-
-
+_warned_no_api = False
 
 # --- Auto-learning of idioms -------------------------------------------------
 
@@ -226,7 +227,7 @@ def _detect_cedict_path():
 
 
 _cedict_map = None
-_brackets = re.compile(r"\[.*?\]\s*")  # strip pinyin in [..]
+_brackets = re.compile(r"\[.*?]\s*")  # strip pinyin in [..]
 _slashes = re.compile(r"\s*/\s*")  # split senses
 
 _WORDS_HK_PATH = os.path.join("data", "wordslist.csv")
@@ -360,16 +361,30 @@ def _load_words_hk_gloss():
                 if not blob:
                     continue
 
-                # Find first line starting with "eng:"
-                english = ""
+                # Collect all lines starting with "eng:"
+                english_lines = []
                 for ln in blob.splitlines():
                     s = ln.strip()
                     if s.lower().startswith("eng:"):
-                        english = s[4:].strip()
-                        break
+                        english_lines.append(s[4:].strip())
 
-                if english and english != "未有內容 NO DATA":
-                    d[hanzi] = english
+                senses = []
+                for line in english_lines:
+                    parts = re.split(r'[;/]', line)
+                    for p in parts:
+                        p = " ".join(p.split())
+                        if p:
+                            senses.append(p)
+                # dedupe while preserving order
+                seen = set()
+                multi = []
+                for x in senses:
+                    if x.lower() not in seen:
+                        seen.add(x.lower())
+                        multi.append(x)
+
+                if multi and multi[0] != "未有內容 NO DATA":
+                    d[hanzi] = " • " + "\n • ".join(multi)
     except Exception as e:
         # Optional: print for diagnostics
         if os.environ.get("APP_DEBUG"):
@@ -534,13 +549,14 @@ def segment_and_gloss(hanzi: str) -> str:
     return " ".join(gloss.split()).strip()
 
 def _get_openai():
-    global _client
+    global _client, _warned_no_api
     if _client is None:
         # Accept both standard and project-specific env var names
-        key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_JYUTPING_API_KEY")
+        key = os.getenv("OPENAI_API_KEY")
         if not key:
-            if os.environ.get("APP_DEBUG"):
-                print("[openai] No API key found in OPENAI_API_KEY or OPENAI_JYUTPING_API_KEY", file=sys.stderr)
+            if os.environ.get("APP_DEBUG") and not _warned_no_api:
+                print("[openai] No API key found in OPENAI_API_KEY", file=sys.stderr)
+                _warned_no_api = True
             return None
         _client = OpenAI(api_key=key)
     return _client
@@ -601,11 +617,13 @@ def _needs_enrichment(gloss: str) -> bool:
     if not gloss:
         return True
     g = gloss.strip()
+    if g.lower() in _DO_NOT_ENRICH:
+        return False
     # Very short outputs typically aren't helpful
-    if len(g) < 8:
+    if len(g) < 5:
         return True
     # If it's a slash/semicolon composition, we likely want a paraphrase
-    if "/" in g:
+    if "/" in g or ";" in g:
         return True
     # Literal noise / variant markers
     bad_bits = ("variant", "old variant", "[", "]", "|")
@@ -661,6 +679,61 @@ def llm_enrich_gloss(hanzi: str, jyutping: Optional[str] = None) -> Optional[str
         return text or None
     except Exception:
         return None
+
+def get_words_hk_examples(hanzi: str, max_n: int = 6):
+    """
+    Return up to max_n example triplets (zh, jp, en) for a given headword from words.hk data.
+    Each entry is (Hanzi sentence, Jyutping sentence, English translation).
+    """
+    if not hanzi:
+        return []
+
+    path = resource_path("data/words_hk.csv")
+    if not os.path.isfile(path):
+        return []
+
+    triplets = []
+    try:
+        with io.open(path, "r", encoding="utf-8", errors="replace") as f:
+            rdr = csv.reader(f)
+            for row in rdr:
+                if not row or len(row) < 3:
+                    continue
+                if hanzi not in row[1]:
+                    continue
+                blob = "\n".join(c for c in row[2:] if c)
+                if not blob:
+                    continue
+
+                zh_lines = []
+                jp_lines = []
+                en_lines = []
+
+                for ln in blob.splitlines():
+                    s = ln.strip()
+                    if s.lower().startswith("yue:") or s.lower().startswith("粵:"):
+                        zh_lines.append(s.split(":", 1)[1].strip())
+                    elif s.lower().startswith("jyutping:") or s.lower().startswith("jyu:"):
+                        jp_lines.append(s.split(":", 1)[1].strip())
+                    elif s.lower().startswith("eng:") or s.lower().startswith("english:"):
+                        en_lines.append(s.split(":", 1)[1].strip())
+
+                n = max(len(zh_lines), len(jp_lines), len(en_lines))
+                for i in range(n):
+                    zh = zh_lines[i] if i < len(zh_lines) else ""
+                    jp = jp_lines[i] if i < len(jp_lines) else ""
+                    en = en_lines[i] if i < len(en_lines) else ""
+                    if zh or jp or en:
+                        triplets.append((zh, jp, en))
+                    if len(triplets) >= max_n:
+                        break
+                if len(triplets) >= max_n:
+                    break
+    except Exception as e:
+        if os.environ.get("APP_DEBUG"):
+            print(f"[get_words_hk_examples] failed: {e}", file=sys.stderr)
+
+    return triplets
 
 # def test_openai_connection():
 #     key = os.environ.get("OPENAI_API_KEY") or os.environ.get("OPENAI_JYUTPING_API_KEY")

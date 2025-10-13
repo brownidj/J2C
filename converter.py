@@ -12,6 +12,16 @@ import io
 import os
 import urllib.request
 from typing import List
+import csv
+import math
+from functools import lru_cache
+from collections import Counter
+
+# Optional pycantonese import
+try:
+    import pycantonese as _pc
+except Exception:
+    _pc = None
 
 # Keep your demo lexicon as last-resort fallback
 try:
@@ -243,6 +253,69 @@ def _load_rime_map() -> dict:
     return _rime_map
 
 
+# --- Helper: words.hk vocab loader ---
+@lru_cache(maxsize=1)
+def _words_hk_vocab() -> set[str]:
+    """
+    Load a set of Hanzi strings that appear in words.hk (CC-Canto) CSV.
+    We expect a CSV named 'words_hk.csv' in a nearby data directory.
+    """
+    paths_to_try = [
+        os.path.join(os.path.dirname(__file__), "data", "words_hk.csv"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "words_hk.csv"),
+        os.path.join(os.getcwd(), "data", "words_hk.csv"),
+    ]
+    for p in paths_to_try:
+        if os.path.exists(p) and os.path.isfile(p):
+            vocab: set[str] = set()
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    reader = csv.reader(f)
+                    for row in reader:
+                        if not row:
+                            continue
+                        han = (row[0] or "").strip()
+                        # skip header if present
+                        if han and han != "hanzi":
+                            vocab.add(han)
+                return vocab
+            except Exception:
+                continue
+    return set()
+
+# --- Helper: HKCanCor spoken frequency loader ---
+@lru_cache(maxsize=1)
+def _spoken_freq_counter() -> Counter:
+    """
+    Build a frequency counter of Hanzi tokens from HKCanCor (pycantonese),
+    used to re-rank JP→Hanzi candidates toward spoken Cantonese.
+    If pycantonese or the corpus is unavailable, returns an empty Counter.
+    """
+    if _pc is None:
+        return Counter()
+    try:
+        corpus = _pc.hkcancor()
+    except Exception:
+        return Counter()
+    cnt: Counter = Counter()
+    try:
+        for sent in corpus.sents():
+            for token in sent:
+                tok = str(token).strip()
+                if tok:
+                    cnt[tok] += 1
+    except Exception:
+        try:
+            for utt in corpus.utterances():
+                txt = getattr(utt, "transcript_text", "") or ""
+                for ch in txt:
+                    if ch.strip():
+                        cnt[ch] += 1
+        except Exception:
+            return Counter()
+    return cnt
+
+
 def _segment_with_rime(jp: str, rmap: dict) -> str:
     """Greedy longest-match segmentation using RIME map.
     Returns a single Hanzi string if every span is matched; else empty string.
@@ -271,40 +344,77 @@ def translate_jyutping_to_candidates(jyutping: str, top_n: int = 5) -> List[str]
     if not norm:
         return []
 
+    candidates: List[str] = []
+
     # 1) Exact phrase match from RIME (no bundled lexicon needed)
     try:
         rmap = _load_rime_map()
         if norm in rmap:
-            return rmap.get(norm, [])[:top_n]
+            candidates.extend(rmap.get(norm, []))
         # 1b) Greedy longest-match segmentation using RIME entries
         seg = _segment_with_rime(norm, rmap)
         if seg:
-            return [seg][:top_n]
+            candidates.append(seg)
     except Exception:
         # Ignore loading/parse errors and try fallbacks
         rmap = {}
 
     # 2) Fallback to your local demo lexicon (if present)
-    if norm in _DEMO_LEXICON:
-        return _DEMO_LEXICON[norm][:top_n]
+    if not candidates and norm in _DEMO_LEXICON:
+        candidates.extend(_DEMO_LEXICON[norm])
 
     # 3) Naive token-wise fallback (after segmentation attempt): try per-syllable from RIME, else demo
-    tokens = norm.split()
-    pieces = []
-    for t in tokens:
-        got = None
-        if rmap and t in rmap:
-            got = rmap[t][0]
-        elif t in _DEMO_LEXICON:
-            got = _DEMO_LEXICON[t][0]
-        if got is None:
-            pieces.append("[" + t + "]")  # visibly mark unknowns
-        else:
-            pieces.append(got)
-    joined = "".join(pieces)
-    if joined:
-        return [joined]
-    return []
+    if not candidates:
+        tokens = norm.split()
+        pieces = []
+        for t in tokens:
+            got = None
+            if rmap and t in rmap:
+                got = rmap[t][0]
+            elif t in _DEMO_LEXICON:
+                got = _DEMO_LEXICON[t][0]
+            if got is None:
+                pieces.append("[" + t + "]")  # visibly mark unknowns
+            else:
+                pieces.append(got)
+        joined = "".join(pieces)
+        if joined:
+            candidates.append(joined)
+
+    # De-duplicate while preserving order
+    seen: set[str] = set()
+    deduped: List[str] = []
+    for h in candidates:
+        if h not in seen:
+            seen.add(h)
+            deduped.append(h)
+    candidates = deduped
+
+    # --- Spoken-Cantonese re-ranking (words.hk + HKCanCor) ---
+    try:
+        vocab = _words_hk_vocab()
+    except Exception:
+        vocab = set()
+    try:
+        spoken_freq = _spoken_freq_counter()
+    except Exception:
+        spoken_freq = Counter()
+
+    scored: list[tuple[str, float]] = []
+    for idx, h in enumerate(candidates):
+        # baseline favors earlier candidates from RIME exact / segmentation
+        base = max(0, (len(candidates) - idx))
+        boost_vocab = 10.0 if h in vocab else 0.0
+        boost_spoken = 0.0
+        if spoken_freq:
+            f = spoken_freq.get(h, 0)
+            if f > 0:
+                boost_spoken = 2.0 * math.log1p(f)
+        score = base + boost_vocab + boost_spoken
+        scored.append((h, score))
+
+    scored.sort(key=lambda t: t[1], reverse=True)
+    return [h for (h, _s) in scored][:top_n]
 
 
 if __name__ == "__main__":

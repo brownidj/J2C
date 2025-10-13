@@ -1,0 +1,9 @@
+_IDIOMATIC_MAP = {
+    # ... existing entries ...
+    "你好嘢": "well done / nice one",  # nei5 hou2 je5
+    "咁啱": "what a coincidence / just right",  # gam3 ngaam1
+    "抵死": "so funny / hilarious",  # dai2 sei2
+    "有心啦": "thanks for the thought / that’s kind of you",  # jau5 sam1 laa1
+    "行開啲": "move aside a bit",  # haang4 hoi1 di1
+    # ... remaining entries ...
+}

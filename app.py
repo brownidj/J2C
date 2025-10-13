@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 
 import os
+import re
 import sys
 
-from dotenv import load_dotenv
-
-from PySide6.QtCore import QFile, QIODevice, QCoreApplication
+from PySide6.QtCore import Qt, QFile, QIODevice, QCoreApplication
 from PySide6.QtUiTools import QUiLoader
 from PySide6.QtWidgets import QApplication, QLineEdit, QTextEdit, QPushButton, QMessageBox
 
@@ -13,12 +12,12 @@ from converter import translate_jyutping_to_candidates
 from gloss_providers import (gloss_from_hanzi,
                              segment_and_gloss,
                              normalize_hanzi,
-                             llm_enrich_gloss,
-                             _idiomatic_template)
+                             _idiomatic_template,
+                             get_words_hk_examples)
+from canto_explain import analyze, Options
 from utils_path import resource_path
 
 # Load .env variables as early as possible
-load_dotenv()
 
 # Help Qt find plugins inside the frozen app on macOS
 if getattr(sys, "frozen", False) and sys.platform == "darwin":
@@ -27,11 +26,55 @@ if getattr(sys, "frozen", False) and sys.platform == "darwin":
     )
     QCoreApplication.addLibraryPath(plugins_dir)
 
+def _split_senses_examples(meanings: list[str], max_senses: int = 6):
+    """
+    Split meanings into concise senses vs. example sentences.
+    Heuristic: examples end with an English sentence terminator (., !, ?).
+    Any leading bullet '•' is stripped before testing.
+    """
+    senses, examples = [], []
+    if not meanings:
+        return senses, examples
+
+    term_re = re.compile(r'[.!?]\s*$')
+
+    # normalize bullets and whitespace
+    for m in meanings:
+        s = (m or "").strip()
+        if s.startswith("•"):
+            s = s.lstrip("•").strip()
+        if not s:
+            continue
+
+        # Example if ends with . ! ? and not a basic infinitive sense like 'to eat'
+        if term_re.search(s) and not s.lower().startswith("to "):
+            examples.append(s)
+        else:
+            senses.append(s)
+
+    # dedupe (preserve order)
+    def _dedup(seq):
+        seen = set(); out = []
+        for x in seq:
+            k = x.lower()
+            if k not in seen:
+                seen.add(k); out.append(x)
+        return out
+
+    senses   = _dedup(senses)[:max_senses]
+    examples = _dedup(examples)
+    return senses, examples
 
 class TranslatorApp(object):
     def __init__(self, ui_path):
         # self.app = QApplication(sys.argv)
         self.window = self._load_ui(ui_path)
+        self._last_examples = []
+        # English output may be a QTextEdit or QLineEdit named 'english_text'
+        self.english_text = self._find_english_widget(self.window)
+        self.usage_button = self.window.findChild(QPushButton, "usage_button")
+        if self.usage_button:
+            self.usage_button.clicked.connect(self.on_usage_clicked)
 
         # Grab widgets by objectName defined in Qt Designer
         self.jyutping_text = self.window.findChild(QLineEdit, "jyutping_text")
@@ -47,9 +90,6 @@ class TranslatorApp(object):
         if self.jyutping_text is not None:
             self.jyutping_text.textChanged.connect(self.on_jyutping_text_changed)
             self.jyutping_text.returnPressed.connect(self.translate_text)
-
-        # English output may be a QTextEdit or QLineEdit named 'english_text'
-        self.english_text = self._find_english_widget(self.window)
 
     def _find_english_widget(self, window):
         w = window.findChild(QTextEdit, "english_text")
@@ -119,7 +159,6 @@ class TranslatorApp(object):
 
         # hanzi -> english
         english = ""
-        used_llm = False
         if hanzi:
             try:
                 # 1) Idiomatic map first (deterministic, no LLM)
@@ -130,34 +169,83 @@ class TranslatorApp(object):
                 if idiom:
                     english = idiom
                 else:
-                    # 2) Primary dictionary/corpus gloss
-                    english = gloss_from_hanzi(hanzi) or ""
-
-                    # 3) Fallback: segment and compose
-                    if not english:
-                        english = segment_and_gloss(hanzi) or ""
-
-                    # 4) Heuristic: decide if we need LLM enrichment
+                    # 2) Cantonese-first meanings via canto_explain
                     try:
-                        from gloss_providers import _needs_enrichment as needs_enrichment
-                    except Exception:
-                        def needs_enrichment(s: str) -> bool:
-                            s = (s or "").strip()
-                            return (not s) or len(s) < 8 or ("/" in s)
+                        ce_result = analyze(hanzi, Options(include_examples=False))
+                        meanings = getattr(ce_result, "meanings", []) or []
 
-                    if needs_enrichment(english):
-                        enriched = llm_enrich_gloss(hanzi, jp)
-                        if enriched:
-                            english = enriched
-                            used_llm = True
+                        # normalize to list of strings before splitting
+                        if isinstance(meanings, str):
+                            meanings = [x for x in meanings.split("\n") if x.strip()]
+                        else:
+                            meanings = [str(x).strip() for x in meanings if str(x).strip()]
+
+                        if meanings:
+                            senses, examples = _split_senses_examples(meanings, max_senses=6)
+                            print("[debug] meanings count:", len(meanings))
+                            print("[debug] senses:", senses)
+                            print("[debug] examples:", examples)
+                            self._last_examples = examples
+                            english = "\n".join(f"• {s}" for s in senses)
+                        else:
+                            self._last_examples = []
+                    except Exception as ce_err:
+                        if os.environ.get("APP_DEBUG"):
+                            print(f"[app] canto_explain analyze failed: {ce_err}")
+
+                    # 3) Fallback: segment and compose (local)
+                    if not english:
+                        english = gloss_from_hanzi(hanzi) or ""
+                        if not english:
+                            english = segment_and_gloss(hanzi) or ""
+
+                    # Post-process fallback output: split examples out if we have multi-line glosses
+                    # Post-process fallback output: split examples out if we have multi-line glosses
+                if english and not getattr(self, "_last_examples", None):
+                    # Split on both newlines and bullets
+                    raw_parts = re.split(r"[•\n]+", str(english))
+                    lines = [ln.strip() for ln in raw_parts if ln.strip()]
+                    if lines:
+                        senses_fb, examples_fb = _split_senses_examples(lines, max_senses=6)
+                        if os.environ.get("APP_DEBUG"):
+                            print("[debug] (post-fallback) senses:", senses_fb)
+                            print("[debug] (post-fallback) examples:", examples_fb)
+                        self._last_examples = examples_fb
+                        english = "\n".join(f"• {s}" for s in senses_fb)
+
+                # If we still don't have per-example triplets, try words.hk examples
+                if hanzi and not self._last_examples:
+                    try:
+                        trip = get_words_hk_examples(hanzi, max_n=6)
+                        if os.environ.get("APP_DEBUG"):
+                            print("[debug] words.hk triplets:", trip)
+                        if trip:
+                            self._last_examples = trip
+                    except Exception as ex:
+                        if os.environ.get("APP_DEBUG"):
+                            print("[app] get_words_hk_examples failed:", ex)
+
             except Exception as e:
                 if os.environ.get("APP_DEBUG"):
                     print(f"[app] gloss lookup failed: {e}")
                 english = ""
 
-        if used_llm and english:
-            english = f"{english} (Used ChatGPT)"
+        if not getattr(self, "_last_examples", None):
+            self._last_examples = []
 
+        # Prefer words.hk triplets (Hanzi, Jyutping, English) when available
+        try:
+            from gloss_providers import get_words_hk_examples
+            if hanzi:
+                trip = get_words_hk_examples(hanzi, max_n=6)
+                if trip:
+                    # Override examples with triplets so the dialog can render per-entry zh/jp/en
+                    self._last_examples = trip
+                    if os.environ.get("APP_DEBUG"):
+                        print("[debug] using words.hk triplets:", trip)
+        except Exception as ex:
+            if os.environ.get("APP_DEBUG"):
+                print("[app] get_words_hk_examples unavailable or failed:", ex)
         self._set_widget_text(self.english_text, english or "(no English meaning found)")
 
 
@@ -171,13 +259,60 @@ class TranslatorApp(object):
             self.clear_button.setEnabled(False)
 
     def on_jyutping_text_changed(self, text):
+        # If you’re keeping the physical clear_button:
         if self.clear_button is not None:
             self.clear_button.setEnabled(bool(text.strip()))
+
+        # NEW: when the line edit is cleared (including via the built-in ✕),
+        # also clear the Hanzi and English fields.
+        if not (text or "").strip():
+            if self.canto_text is not None:
+                self.canto_text.clear()
+            self._set_widget_text(self.english_text, "")
 
     def run(self):
         self.window.show()
         app = QApplication.instance()
         return app.exec() if app is not None else 0
+
+    def on_usage_clicked(self):
+        examples = getattr(self, "_last_examples", []) or []
+        if not examples:
+            QMessageBox.information(self.window, "Usage", "No usage examples available.")
+            return
+        hanzi = self.canto_text.text() if self.canto_text else ""
+        jyutping = self.jyutping_text.text() if self.jyutping_text else ""
+        header = f"{hanzi} ({jyutping})"
+        lines = [header, ""]
+        # If examples are triplets (zh, jp, en), render each as a 3-line entry.
+        rendered = False
+        for e in (self._last_examples or [])[:6]:
+            if isinstance(e, (tuple, list)) and len(e) >= 3:
+                zh = (e[0] or hanzi).strip()
+                jp = (e[1] or jyutping).strip()
+                en = (e[2] or "").strip()
+                if zh or jp or en:
+                    lines.append(f"• {zh}")
+                    if jp:
+                        lines.append(f"  ({jp})")
+                    if en:
+                        lines.append(f"  {en}")
+                    lines.append("")
+                    rendered = True
+
+        # If no triplets, fall back to English-only bullets (keep at most 6)
+        if not rendered:
+            for e in (self._last_examples or [])[:6]:
+                lines.append(f"• {str(e)}")
+
+        text = "\n".join(lines).rstrip()
+        msg = QMessageBox(self.window)
+        msg.setWindowTitle("Usage examples")
+        # Make the text selectable so users can copy examples
+        msg.setTextInteractionFlags(msg.textInteractionFlags() | Qt.TextSelectableByMouse)
+        msg.setIcon(QMessageBox.Information)
+        msg.setText(text)
+        msg.exec()
 
 
 if __name__ == "__main__":
