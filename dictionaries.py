@@ -14,6 +14,13 @@ _DEMO_LEXICON = {
     "hou2 di1 ge3 baan2 bun2": ["好啲嘅版本", "better version"],
 }
 
+_HIGH_FREQ_CHAR = {
+    "sik6": ["食"],
+    "zo2":  ["咗", "佐"],   # order matters
+    "mei6": ["未"],
+    "aa3":  ["呀", "吖"],
+}
+
 _VARIANT_TO_STANDARD = {
     '㛋': '你',
     '㝀': '好',
@@ -30,12 +37,11 @@ _VARIANT_TO_STANDARD = {
     '㔽': '有',  # jau5
     '㑄': '冇',  # mou5
     '㙤': '啦',  # laa1/laa3 SFP (喇/啦 family)
-}
-
-_DO_NOT_ENRICH = {
-    "happy", "thanks", "thank you", "sorry", "yes", "no", "okay", "ok",
-    "sure", "fine", "great", "cool", "hello", "hi", "bye", "good", "bad",
-    "busy", "free"
+    "㓔": "謝",
+    "㖝": "未",   # U+359D
+    "㝝": "未",   # U+375D (some corpora use this one)
+    "㝾": "咗",
+    "㗎": "呀",
 }
 
 # Common conversational Cantonese idioms / set phrases.
@@ -126,6 +132,8 @@ _IDIOMATIC_MAP = {
 
     # Eating / Drinking
     "食咗未": "have you eaten yet?",  # sik6 zo2 mei6
+    "食咗飯未呀": "Have you eaten yet?",   # sik6 zo2 faan6 mei6 aa3
+    "你食咗飯未呀": "Have you eaten yet?",    # nei5 sik6 zo2 faan6 mei6 aa3
     "食飯": "have a meal",  # sik6 faan6
     "開飯": "time to eat",  # hoi1 faan6
     "食唔食": "do you want to eat?",  # sik6 m4 sik6
@@ -323,6 +331,14 @@ _IDIOMATIC_MAP = {
     "抵死": "so funny / hilarious",  # dai2 sei2
     "有心啦": "thanks for the thought / that’s kind of you",  # jau5 sam1 laa1
     "行開啲": "move aside a bit",  # haang4 hoi1 di1
+    "好多謝": "thank you very much",  # hou2 do1 ze6
+    "食咗未呀": "Have you eaten yet"   # sik6 zo2 mei6 aa3
+}
+
+_DO_NOT_ENRICH = {
+    "happy", "thanks", "thank you", "sorry", "yes", "no", "okay", "ok",
+    "sure", "fine", "great", "cool", "hello", "hi", "bye", "good", "bad",
+    "busy", "free"
 }
 
 _GENERIC_SENSE_WORDS = {
@@ -343,5 +359,5 @@ _GENERIC_SENSE_WORDS = {
     # place / direction (generic)
     "here","there","inside","outside","up","down","left","right",
     # frequency / amount
-    "often","sometimes","seldom","rarely","always","enough","many","much","few","little",
+    "often","sometimes","seldom","rarely","always","enough","many","much","few","little", "late",
 }

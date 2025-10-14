@@ -6,8 +6,8 @@
    <rect>
     <x>0</x>
     <y>0</y>
-    <width>840</width>
-    <height>300</height>
+    <width>843</width>
+    <height>356</height>
    </rect>
   </property>
   <property name="windowTitle">
@@ -84,7 +84,7 @@
         <property name="font">
          <font>
           <family>Arial</family>
-          <pointsize>24</pointsize>
+          <pointsize>20</pointsize>
          </font>
         </property>
         <property name="verticalScrollBarPolicy">
@@ -192,7 +192,7 @@
       <item>
        <widget class="QPushButton" name="usage_button">
         <property name="text">
-         <string>Usage</string>
+         <string>Usage (Advanced)</string>
         </property>
        </widget>
       </item>

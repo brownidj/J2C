@@ -8,6 +8,7 @@ import unicodedata
 from typing import Optional
 from openai import OpenAI
 
+
 from utils_path import resource_path
 try:
     from dictionaries import (_DEMO_LEXICON,
@@ -21,6 +22,15 @@ except Exception:
     _GENERIC_SENSE_WORDS = set()
     _VARIANT_TO_STANDARD = {}
     _DO_NOT_ENRICH = set()
+
+# --- Tunables from settings.py (with safe defaults) -----------------------
+try:
+    from settings import GENERIC_GLOSS_THRESHOLD, GENERIC_MIN_LENGTH, ENRICH_DEBUG
+except Exception:
+    # Defaults if settings.py is missing any of these
+    GENERIC_GLOSS_THRESHOLD = 0.66   # proportion of generic tokens to trigger enrichment
+    GENERIC_MIN_LENGTH = 6           # very short glosses are considered unhelpful
+    ENRICH_DEBUG = False
 
 _INTERNAL_WS_RE = re.compile(r"\s+")
 _STRIP_PUNCT_RE = re.compile(r"[\s，。！？、,．.·…（）()《》〈〉【】「」『』—\-~]+")
@@ -177,7 +187,7 @@ def _demo_hanzi_to_english():
             if isinstance(val, (list, tuple)) and len(val) >= 2:
                 hanzi, eng = val[0], val[1]
                 if isinstance(hanzi, str) and isinstance(eng, str) and hanzi:
-                    m[hanzi.strip()] = eng.strip()
+                    m[_normalize_hanzi_variants(hanzi.strip())] = eng.strip()
     except Exception:
         pass
     _DEMO_HANZI_TO_EN = m
@@ -200,6 +210,97 @@ def normalize_hanzi(s: str) -> str:
     show original Cantonese variants while also showing a standard form.
     """
     return _normalize_hanzi_variants(s or "")
+
+# --- Rare / non‑standard Hanzi detection -----------------------------------
+def _is_cjk_basic(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs (Basic)
+
+def _is_cjk_ext_block(ch: str) -> bool:
+    cp = ord(ch)
+    # CJK extension and compatibility ranges that often include rarer glyphs
+    ranges = [
+        (0x3400, 0x4DBF),   # Extension A
+        (0x20000, 0x2A6DF), # Extension B
+        (0x2A700, 0x2B73F), # Extension C
+        (0x2B740, 0x2B81F), # Extension D
+        (0x2B820, 0x2CEAF), # Extension E
+        (0x2CEB0, 0x2EBEF), # Extension F
+        (0x30000, 0x3134F), # Extension G
+        (0x31350, 0x323AF), # Extension H (part, as of Unicode 15/16)
+        (0xF900,  0xFAFF),  # CJK Compatibility Ideographs
+        (0x2F800, 0x2FA1F), # CJK Compatibility Ideographs Supplement
+    ]
+    return any(lo <= cp <= hi for lo, hi in ranges)
+
+def _rare_chars_by_block(text: str) -> list[str]:
+    """Return characters that are not in the basic CJK block but fall in extension/compat blocks."""
+    rare = []
+    for ch in text or "":
+        if _is_cjk_basic(ch):
+            continue
+        if _is_cjk_ext_block(ch):
+            rare.append(ch)
+    return rare
+
+_CHARCOUNT_CACHE: dict[str, int] | None = None
+
+def _load_char_counts() -> dict[str, int]:
+    """Load char -> count from words.hk-like data/charcount.csv if available."""
+    global _CHARCOUNT_CACHE
+    if isinstance(_CHARCOUNT_CACHE, dict):
+        return _CHARCOUNT_CACHE
+    counts: dict[str, int] = {}
+    try:
+        import csv, io, os
+        csv_path = resource_path('data/charcount.csv')
+        if os.path.exists(csv_path):
+            with io.open(csv_path, 'r', encoding='utf-8', errors='replace') as f:
+                rdr = csv.reader(f)
+                # Accept header or headerless; expect rows like: char,count
+                for row in rdr:
+                    if not row or len(row) < 2:
+                        continue
+                    ch = (row[0] or '').strip()
+                    try:
+                        cnt = int(str(row[1]).strip())
+                    except Exception:
+                        continue
+                    if ch:
+                        counts[ch] = cnt
+    except Exception:
+        counts = {}
+    _CHARCOUNT_CACHE = counts
+    return counts
+
+def rare_chars(text: str, min_count: int = 20) -> list[str]:
+    """Detect rare characters by (a) Unicode block and (b) frequency threshold if available.
+    Returns a de-duplicated list preserving original order.
+    """
+    if not text:
+        return []
+    seen = set()
+    out: list[str] = []
+
+    # Heuristic (a): extension / compatibility blocks
+    for ch in _rare_chars_by_block(text):
+        if ch not in seen:
+            seen.add(ch)
+            out.append(ch)
+
+    # Heuristic (b): low frequency in corpus (words.hk charcount.csv)
+    counts = _load_char_counts()
+    if counts:
+        for ch in text:
+            # consider han characters only
+            name = unicodedata.name(ch, '')
+            if 'CJK UNIFIED IDEOGRAPH' not in name and 'CJK COMPATIBILITY IDEOGRAPH' not in name:
+                continue
+            if counts.get(ch, 0) < min_count:
+                if ch not in seen:
+                    seen.add(ch)
+                    out.append(ch)
+    return out
 
 
 DATA_DIR = os.path.join("data")
@@ -355,6 +456,7 @@ def _load_words_hk_gloss():
                 hanzi = field1.split(",")[0].split(":")[0].strip()
                 if not hanzi:
                     continue
+                hanzi_key = _normalize_hanzi_variants(hanzi)
 
                 # The English lives in the big multi-line blob from row[2:]
                 blob = "\n".join(c for c in row[2:] if c)
@@ -384,7 +486,7 @@ def _load_words_hk_gloss():
                         multi.append(x)
 
                 if multi and multi[0] != "未有內容 NO DATA":
-                    d[hanzi] = " • " + "\n • ".join(multi)
+                    d[hanzi_key] = " • " + "\n • ".join(multi)
     except Exception as e:
         # Optional: print for diagnostics
         if os.environ.get("APP_DEBUG"):
@@ -541,7 +643,7 @@ def segment_and_gloss(hanzi: str) -> str:
             i += len(best)
         else:
             # unknown char; append as-is and advance
-            pieces.append(s[i])
+            pieces.append(f"{s[i]}: (no entry)")
             i += 1
 
     # Join with slashes to indicate composition
@@ -615,31 +717,66 @@ def _needs_enrichment(gloss: str) -> bool:
     Uses _GENERIC_SENSE_WORDS (from dictionaries.py) to decide if most items are bland.
     """
     if not gloss:
+        if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+            print("[enrich] reason=empty_gloss", file=sys.stderr)
         return True
+
     g = gloss.strip()
-    if g.lower() in _DO_NOT_ENRICH:
-        return False
-    # Very short outputs typically aren't helpful
-    if len(g) < 5:
+    gl = g.lower()
+
+    if "(no entry)" in gl:
+        if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+            print("[enrich] reason=no_entry_placeholder", file=sys.stderr)
         return True
-    # If it's a slash/semicolon composition, we likely want a paraphrase
-    if "/" in g or ";" in g:
+
+    # Respect explicit do-not-enrich list
+    try:
+        if gl in _DO_NOT_ENRICH:
+            if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+                print("[enrich] reason=do_not_enrich_hit", file=sys.stderr)
+            return False
+        # exact (case sensitive) as a secondary check
+        if g in _DO_NOT_ENRICH:
+            if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+                print("[enrich] reason=do_not_enrich_hit_exact", file=sys.stderr)
+            return False
+    except Exception:
+        pass
+
+    # Very short outputs are typically not helpful
+    if len(g) < GENERIC_MIN_LENGTH:
+        if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+            print(f"[enrich] reason=too_short len={len(g)} < {GENERIC_MIN_LENGTH}", file=sys.stderr)
         return True
+
     # Literal noise / variant markers
     bad_bits = ("variant", "old variant", "[", "]", "|")
-    if any(x in g.lower() for x in bad_bits):
+    if any(x in gl for x in bad_bits):
+        if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+            print("[enrich] reason=noisy_bits", file=sys.stderr)
         return True
 
-    # Tokenize by slash/semicolon — common from dictionary-style senses
+    # Tokenize on slash/semicolon like dictionary senses
     parts = [p.strip().lower() for p in re.split(r"[;/]", g) if p.strip()]
     if not parts:
+        if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+            print("[enrich] reason=no_parts", file=sys.stderr)
         return True
 
-    # Count how many parts are generic; if *most* are generic, enrich.
-    generic_hits = sum(1 for p in parts if p in _GENERIC_SENSE_WORDS)
-    # Require the majority to be generic before enriching, to avoid false positives
-    threshold = max(1, (len(parts) * 2) // 3)  # ~ two-thirds
-    if generic_hits >= threshold:
+    # Compute proportion of generic tokens using dictionaries._GENERIC_SENSE_WORDS
+    try:
+        generic_hits = sum(1 for p in parts if p in _GENERIC_SENSE_WORDS)
+    except Exception:
+        generic_hits = 0
+
+    ratio = generic_hits / max(1, len(parts))
+
+    if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+        print(f"[enrich] parts={parts} generic_hits={generic_hits} ratio={ratio:.2f} threshold={GENERIC_GLOSS_THRESHOLD}", file=sys.stderr)
+
+    if ratio >= GENERIC_GLOSS_THRESHOLD:
+        if ENRICH_DEBUG or os.environ.get("APP_DEBUG"):
+            print("[enrich] reason=ratio_threshold", file=sys.stderr)
         return True
 
     return False
@@ -723,6 +860,40 @@ def get_words_hk_examples(hanzi: str, max_n: int = 6):
                     zh = zh_lines[i] if i < len(zh_lines) else ""
                     jp = jp_lines[i] if i < len(jp_lines) else ""
                     en = en_lines[i] if i < len(en_lines) else ""
+
+                    # 1) Extract inline Jyutping embedded in Hanzi (e.g., "…（jau4 …）" or "(jau4 …)")
+                    #    If found, use it as jp and strip from zh.
+                    if zh:
+                        m = re.search(r"[（(]([A-Za-z0-9\s,;:_\-]+)[)）]", zh)
+                        if m and not jp:
+                            inline = m.group(1).strip()
+                            # Heuristic: treat as Jyutping if it contains tone digits
+                            if re.search(r"\b[1-6]\b", inline) or re.search(r"[a-z]{1,3}[1-6]", inline, flags=re.I):
+                                jp = inline
+                                zh = (zh[:m.start()] + zh[m.end():]).strip()
+                                zh = re.sub(r"\s+", " ", zh)
+
+                    # 2) If still no jp, attempt auto-conversion via pycantonese
+                    if not jp and zh:
+                        try:
+                            import pycantonese as pc
+                            # characters_to_jyutping returns a list; join tokens with spaces, clauses with comma+space
+                            conv = pc.characters_to_jyutping(zh)
+                            if isinstance(conv, list):
+                                # Flatten nested lists/tuples if any
+                                flat = []
+                                for item in conv:
+                                    if isinstance(item, (list, tuple)):
+                                        flat.extend(item)
+                                    else:
+                                        flat.append(item)
+                                jp = " ".join(str(x) for x in flat if x)
+                            elif isinstance(conv, str):
+                                jp = conv
+                            jp = (jp or "").strip()
+                        except Exception:
+                            pass
+
                     if zh or jp or en:
                         triplets.append((zh, jp, en))
                     if len(triplets) >= max_n:
@@ -758,6 +929,53 @@ def get_words_hk_examples(hanzi: str, max_n: int = 6):
 #     except Exception as e:
 #         print(f"[ChatGPT Test] ❌ Connection failed: {e}")
 
+
+def best_gloss(hanzi: str, jyutping: Optional[str] = None) -> tuple[str, bool]:
+    """
+    Compute the best English gloss for given Hanzi (and optional Jyutping),
+    returning (gloss, used_llm_flag).
+    """
+    used_llm = False
+    # Debug: surface rare characters to help diagnose odd mappings (e.g., 㓔)
+    if os.environ.get('APP_DEBUG') and hanzi:
+        rc = rare_chars(hanzi)
+        if rc:
+            print(f"[debug] rare-chars detected: {rc}", file=sys.stderr)
+    if not hanzi:
+        return ("", used_llm)
+
+    # 0) Idiomatic shortcut (exact/substring) — run this BEFORE any dictionary fallback.
+    tpl_early = _idiomatic_template(hanzi, jyutping)
+    if tpl_early:
+        if os.environ.get("APP_DEBUG"):
+            print("[idiom] early match via _IDIOMATIC_MAP", file=sys.stderr)
+        return (tpl_early, used_llm)
+
+    # 1) direct gloss
+    gloss = gloss_from_hanzi(hanzi)
+
+    # 2) segmentation fallback if enrichment is needed
+    if hanzi and _needs_enrichment(gloss):
+        try:
+            seg = segment_and_gloss(hanzi)
+        except Exception:
+            seg = ""
+        if seg:
+            gloss = seg
+
+    # 2.5) Deterministic idioms to avoid LLM drift
+    tpl = _idiomatic_template(hanzi, jyutping)
+    if tpl and _needs_enrichment(gloss):
+        gloss = tpl
+
+    # 3) LLM enrichment if still in need
+    if hanzi and _needs_enrichment(gloss):
+        enriched = llm_enrich_gloss(hanzi, jyutping)
+        if enriched:
+            gloss = enriched
+            used_llm = True
+
+    return (gloss or "", used_llm)
 
 if __name__ == "__main__":
     # test_openai_connection()
@@ -824,5 +1042,12 @@ if __name__ == "__main__":
             if enriched:
                 gloss = enriched
                 used_llm = True
+        # Debug: show if demo lexicon contains the normalized key
+        if os.environ.get("APP_DEBUG"):
+            try:
+                demo_map = _demo_hanzi_to_english()
+                print(f"[debug] demo_has_key={normalize_hanzi(hanzi) in demo_map} for key={normalize_hanzi(hanzi)}")
+            except Exception:
+                pass
         out_meaning = gloss + (" (Used ChatGPT)" if used_llm else "")
         print(f"Jyutping: {jp}\nHanzi: {hanzi or '(none)'}\nMeaning: {out_meaning}\n{'-' * 40}")

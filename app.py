@@ -185,8 +185,16 @@ class TranslatorApp(object):
                             print("[debug] meanings count:", len(meanings))
                             print("[debug] senses:", senses)
                             print("[debug] examples:", examples)
-                            self._last_examples = examples
-                            english = "\n".join(f"• {s}" for s in senses)
+                            # If senses are only placeholders like "喺: (no entry)", drop them and fall back.
+                            only_placeholders = bool(senses) and all("(no entry)" in s.lower() for s in senses)
+                            if only_placeholders:
+                                if os.environ.get("APP_DEBUG"):
+                                    print("[debug] dropping placeholder senses; will fallback")
+                                self._last_examples = []
+                                english = ""
+                            else:
+                                self._last_examples = examples
+                                english = "\n".join(f"• {s}" for s in senses)
                         else:
                             self._last_examples = []
                     except Exception as ce_err:
@@ -235,7 +243,7 @@ class TranslatorApp(object):
 
         # Prefer words.hk triplets (Hanzi, Jyutping, English) when available
         try:
-            from gloss_providers import get_words_hk_examples
+            # from gloss_providers import get_words_hk_examples
             if hanzi:
                 trip = get_words_hk_examples(hanzi, max_n=6)
                 if trip:

@@ -16,6 +16,7 @@ import csv
 import math
 from functools import lru_cache
 from collections import Counter
+import re
 
 # Optional pycantonese import
 try:
@@ -28,6 +29,16 @@ try:
     from dictionaries import _DEMO_LEXICON
 except Exception:
     _DEMO_LEXICON = {}
+
+# Variant normalization map (moved to dictionaries.py); provide small fallback
+try:
+    from dictionaries import _VARIANT_TO_STANDARD
+except Exception:
+    _VARIANT_TO_STANDARD = {
+        "㝾": "咗",
+        "㖝": "未",
+        "㗎": "呀",   # conservative fallback; real mapping may differ
+    }
 
 _RIME_JYUT_URL = "https://raw.githubusercontent.com/rime/rime-cantonese/main/jyut6ping3.dict.yaml"
 _RIME_JYUT_URL_BUILD = "https://raw.githubusercontent.com/rime/rime-cantonese/main/build/jyut6ping3.dict.yaml"
@@ -45,6 +56,67 @@ def normalize_jyutping(text: str) -> str:
     lowered = text.strip().lower()
     tokens = lowered.split()
     return " ".join(tokens)
+
+
+# --- Jyutping sanitizer and variant normalization helpers ---
+_JP_KEEP_RE = re.compile(r"[^a-z0-9\s]")
+
+def _sanitize_jp_for_lookup(s: str) -> str:
+    """
+    Lowercase, strip, remove punctuation (keep a-z, 0-9 tones and spaces), collapse spaces.
+    """
+    if not s:
+        return ""
+    s = s.lower().strip()
+    s = _JP_KEEP_RE.sub(" ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+def _normalize_variants(hz: str) -> str:
+    if not hz:
+        return hz
+    return "".join(_VARIANT_TO_STANDARD.get(ch, ch) for ch in hz)
+
+# Ultra-common phrase overrides (keep tiny to avoid hard-coding too much)
+_PHRASE_JP2HZ = {
+    "sik6 zo2 mei6 aa3": "食咗未呀",
+    "nei5 sik6 zo2 faan6 mei6 aa3": "你食咗飯未呀",
+}
+
+# High-frequency character bias for per-syllable assembly
+_HIGH_FREQ_CHAR = {
+    "sik6": ["食"],
+    "zo2":  ["咗", "佐"],
+    "mei6": ["未"],
+    "aa3":  ["呀", "吖"],
+    "aa1":  ["呀", "吖"],
+    "aa4":  ["呀", "吖"],
+}
+
+def _best_candidate_for_token(t: str, rmap: dict) -> str | None:
+    """
+    Choose the most plausible Hanzi for a single Jyutping syllable token,
+    preferring high-frequency biases when available.
+    """
+    # Known per-syllable options from RIME
+    options = rmap.get(t) if rmap else None
+    if options:
+        # bias toward preferred characters if present
+        prefs = _HIGH_FREQ_CHAR.get(t, [])
+        for pref in prefs:
+            for cand in options:
+                if cand and pref in cand:
+                    return cand
+        return options[0]
+
+    # Fallback to demo lexicon
+    if t in _DEMO_LEXICON:
+        return _DEMO_LEXICON[t][0]
+
+    # Very common particles not always in per-syllable lists
+    if t in ("aa3", "aa1", "aa4"):
+        return "呀"
+    return None
 
 
 def _ensure_cache_dir() -> None:
@@ -340,9 +412,13 @@ def _segment_with_rime(jp: str, rmap: dict) -> str:
 
 
 def translate_jyutping_to_candidates(jyutping: str, top_n: int = 5) -> List[str]:
-    norm = normalize_jyutping(jyutping)
+    norm = _sanitize_jp_for_lookup(normalize_jyutping(jyutping))
     if not norm:
         return []
+
+    # 0) Tiny phrase override for extremely common greetings
+    if norm in _PHRASE_JP2HZ:
+        return [_normalize_variants(_PHRASE_JP2HZ[norm])]
 
     candidates: List[str] = []
 
@@ -368,18 +444,17 @@ def translate_jyutping_to_candidates(jyutping: str, top_n: int = 5) -> List[str]
         tokens = norm.split()
         pieces = []
         for t in tokens:
-            got = None
-            if rmap and t in rmap:
-                got = rmap[t][0]
-            elif t in _DEMO_LEXICON:
-                got = _DEMO_LEXICON[t][0]
-            if got is None:
-                pieces.append("[" + t + "]")  # visibly mark unknowns
-            else:
+            got = _best_candidate_for_token(t, rmap)
+            if got:
                 pieces.append(got)
+            # else: silently skip unknown token; do not emit debug markers
         joined = "".join(pieces)
         if joined:
             candidates.append(joined)
+
+    # Normalize rare variants to standard forms
+    if candidates:
+        candidates = [_normalize_variants(h) for h in candidates if h]
 
     # De-duplicate while preserving order
     seen: set[str] = set()
@@ -391,14 +466,21 @@ def translate_jyutping_to_candidates(jyutping: str, top_n: int = 5) -> List[str]
     candidates = deduped
 
     # --- Spoken-Cantonese re-ranking (words.hk + HKCanCor) ---
+    vocab = set()
+    spoken_freq = Counter()
+
     try:
         vocab = _words_hk_vocab()
     except Exception:
-        vocab = set()
-    try:
-        spoken_freq = _spoken_freq_counter()
-    except Exception:
-        spoken_freq = Counter()
+        pass
+
+    # Opt-in: only load spoken frequency if explicitly requested
+    use_spoken = os.environ.get("APP_USE_SPOKEN_FREQ") == "1"
+    if use_spoken:
+        try:
+            spoken_freq = _spoken_freq_counter()
+        except Exception:
+            spoken_freq = Counter()
 
     scored: list[tuple[str, float]] = []
     for idx, h in enumerate(candidates):
